@@ -20,8 +20,7 @@ package cmd
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/sha1"
-	"crypto/sha512"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -214,6 +213,8 @@ func encodeRequestParams(params url.Values) string {
 		escaped = strings.Replace(escaped, "+", "%20", -1)
 		// we need to ensure * is not escaped
 		escaped = strings.Replace(escaped, "%2A", "*", -1)
+		// Mold uses Java URLEncoder rules, which encode a tilde as %7E.
+		escaped = strings.Replace(escaped, "~", "%7E", -1)
 		buf.WriteString(escaped)
 	}
 	return buf.String()
@@ -277,25 +278,12 @@ func buildAPIRequestParams(r *Request, api string, args []string) url.Values {
 }
 
 func signRequest(unsignedRequest, secretKey, algorithm string) (string, error) {
-	signatureAlgorithm, err := config.NormalizeSignatureAlgorithm(algorithm)
-	if err != nil {
+	if _, err := config.NormalizeSignatureAlgorithm(algorithm); err != nil {
 		return "", err
 	}
-
-	var signature []byte
-	switch signatureAlgorithm {
-	case config.SignatureAlgorithmHmacSHA1:
-		mac := hmac.New(sha1.New, []byte(secretKey))
-		mac.Write([]byte(strings.ToLower(unsignedRequest)))
-		signature = mac.Sum(nil)
-	case config.SignatureAlgorithmHmacSHA512:
-		mac := hmac.New(sha512.New, []byte(secretKey))
-		mac.Write([]byte(strings.ToLower(unsignedRequest)))
-		signature = mac.Sum(nil)
-	default:
-		return "", errors.New("signature algorithm must be concrete")
-	}
-	return base64.StdEncoding.EncodeToString(signature), nil
+	mac := hmac.New(sha256.New, []byte(secretKey))
+	mac.Write([]byte(strings.ToLower(unsignedRequest)))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 func executeSignedAPIRequest(r *Request, unsignedParams url.Values, algorithm string) (*http.Response, error) {
@@ -332,86 +320,6 @@ func parseAPIResponse(body []byte) (map[string]interface{}, error) {
 	}
 
 	return nil, errors.New("failed to decode response")
-}
-
-func isAuthenticationFailure(statusCode int, err error) bool {
-	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-		return true
-	}
-	if err == nil {
-		return false
-	}
-	errText := strings.ToLower(err.Error())
-	for _, marker := range []string{"signature", "authenticate", "authentication", "credential", "unauthoriz", "api key", "apikey"} {
-		if strings.Contains(errText, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func persistDetectedSignatureAlgorithm(r *Request, algorithm string) {
-	r.Config.ActiveProfile.SignatureAlgorithm = algorithm
-	if r.CredentialsSupplied {
-		config.Debug("Credentials supplied on command-line, not persisting detected signature algorithm")
-		return
-	}
-	r.Config.UpdateConfig("signaturealgorithm", algorithm, true)
-}
-
-func detectSignatureAlgorithm(r *Request) (string, error) {
-	attempts := []string{config.SignatureAlgorithmHmacSHA512, config.SignatureAlgorithmHmacSHA1}
-	var lastErr error
-
-	for _, algorithm := range attempts {
-		config.Debug("Trying API signature algorithm probe:", algorithm)
-		params := buildAPIRequestParams(r, "listApis", []string{"listall=true"})
-		params.Add("apiKey", r.Config.ActiveProfile.APIKey)
-		response, err := executeSignedAPIRequest(r, params, algorithm)
-		if err != nil {
-			config.Debug("API signature algorithm probe failed before response for ", algorithm, ": ", err)
-			lastErr = err
-			continue
-		}
-
-		defer response.Body.Close()
-		body, readErr := ioutil.ReadAll(response.Body)
-		if readErr != nil {
-			config.Debug("API signature algorithm probe failed reading response body for ", algorithm, ": ", readErr)
-			lastErr = readErr
-			continue
-		}
-		config.Debug("Signature algorithm probe response body:", string(body))
-		if _, err := parseAPIResponse(body); err == nil {
-			config.Debug("Selected API signature algorithm:", algorithm)
-			persistDetectedSignatureAlgorithm(r, algorithm)
-			return algorithm, nil
-		}
-		lastErr = err
-		if isAuthenticationFailure(response.StatusCode, err) {
-			config.Debug("API signature algorithm probe failed authentication for ", algorithm, ": ", err)
-		} else {
-			config.Debug("API signature algorithm probe failed with non-authentication error for ", algorithm, ": ", err)
-			return "", err
-		}
-	}
-
-	config.Debug("Signature algorithm autodetection failed; attempted algorithms:", strings.Join(attempts, ", "))
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", errors.New("failed to detect signature algorithm")
-}
-
-func activeSignatureAlgorithm(r *Request) (string, error) {
-	signatureAlgorithm, err := config.NormalizeSignatureAlgorithm(r.Config.ActiveProfile.SignatureAlgorithm)
-	if err != nil {
-		return "", err
-	}
-	if signatureAlgorithm == config.SignatureAlgorithmAuto {
-		return detectSignatureAlgorithm(r)
-	}
-	return signatureAlgorithm, nil
 }
 
 func getResponseData(data map[string]interface{}) map[string]interface{} {
@@ -483,11 +391,7 @@ func NewAPIRequest(r *Request, api string, args []string, isAsync bool) (map[str
 		if len(apiKey) > 0 {
 			params.Add("apiKey", apiKey)
 		}
-		signatureAlgorithm, err := activeSignatureAlgorithm(r)
-		if err != nil {
-			return nil, err
-		}
-		response, err := executeSignedAPIRequest(r, params, signatureAlgorithm)
+		response, err := executeSignedAPIRequest(r, params, r.Config.ActiveProfile.SignatureAlgorithm)
 		if err != nil {
 			return nil, err
 		}

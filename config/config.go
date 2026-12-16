@@ -58,12 +58,8 @@ var nonEmptyConfigKeys = map[string]bool{
 // DefaultACSAPIEndpoint is the default API endpoint for CloudStack.
 const DefaultACSAPIEndpoint = "http://localhost:8080/client/api"
 
-// Supported API request signature algorithms.
-const (
-	SignatureAlgorithmAuto       = "auto"
-	SignatureAlgorithmHmacSHA1   = "HmacSHA1"
-	SignatureAlgorithmHmacSHA512 = "HmacSHA512"
-)
+// SignatureAlgorithmHmacSHA256 is the API key signing algorithm used by Mold.
+const SignatureAlgorithmHmacSHA256 = "HmacSHA256"
 
 // Environment variables that mirror CLI flags; flags take precedence.
 const (
@@ -130,18 +126,14 @@ func GetOutputFormats() []string {
 
 // GetSignatureAlgorithms returns the supported API request signature algorithms.
 func GetSignatureAlgorithms() []string {
-	return []string{SignatureAlgorithmAuto, SignatureAlgorithmHmacSHA1, SignatureAlgorithmHmacSHA512}
+	return []string{SignatureAlgorithmHmacSHA256}
 }
 
 // NormalizeSignatureAlgorithm returns a canonical signature algorithm name.
 func NormalizeSignatureAlgorithm(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", SignatureAlgorithmAuto:
-		return SignatureAlgorithmAuto, nil
-	case strings.ToLower(SignatureAlgorithmHmacSHA1):
-		return SignatureAlgorithmHmacSHA1, nil
-	case strings.ToLower(SignatureAlgorithmHmacSHA512):
-		return SignatureAlgorithmHmacSHA512, nil
+	case "", "auto", strings.ToLower(SignatureAlgorithmHmacSHA256):
+		return SignatureAlgorithmHmacSHA256, nil
 	default:
 		return "", errors.New("unsupported signature algorithm")
 	}
@@ -153,7 +145,7 @@ func normalizeProfile(profile *ServerProfile) {
 	}
 	signatureAlgorithm, err := NormalizeSignatureAlgorithm(profile.SignatureAlgorithm)
 	if err != nil {
-		signatureAlgorithm = SignatureAlgorithmAuto
+		signatureAlgorithm = SignatureAlgorithmHmacSHA256
 	}
 	profile.SignatureAlgorithm = signatureAlgorithm
 }
@@ -235,7 +227,7 @@ func defaultProfile() ServerProfile {
 		Domain:             "/",
 		APIKey:             "",
 		SecretKey:          "",
-		SignatureAlgorithm: SignatureAlgorithmAuto,
+		SignatureAlgorithm: SignatureAlgorithmHmacSHA256,
 	}
 }
 
@@ -387,7 +379,7 @@ func saveConfig(cfg *Config) *Config {
 		}
 		signatureAlgorithm, err := NormalizeSignatureAlgorithm(section.Key("signaturealgorithm").String())
 		if err != nil {
-			signatureAlgorithm = SignatureAlgorithmAuto
+			signatureAlgorithm = SignatureAlgorithmHmacSHA256
 		}
 		section.Key("signaturealgorithm").SetValue(signatureAlgorithm)
 		if section.Name() == cfg.Core.ProfileName && cfg.ActiveProfile != nil {

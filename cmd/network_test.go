@@ -18,238 +18,216 @@
 package cmd
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/cloudstack-cloudmonkey/config"
 )
 
-const (
-	testAPIKey    = "api-key"
-	testSecretKey = "secret-key"
-)
+const testAPIKey = "Mold+Key ~*한글"
+const testSecretKey = "fixture-secret-do-not-use"
 
-type signatureAttempt struct {
-	Command   string
-	Algorithm string
-}
-
-type signatureTestServer struct {
-	server   *httptest.Server
-	attempts []signatureAttempt
-	mu       sync.Mutex
-}
-
-func newSignatureTestServer(t *testing.T, allowedAlgorithms map[string]bool) *signatureTestServer {
-	t.Helper()
-	testServer := &signatureTestServer{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if err := req.ParseForm(); err != nil {
-			http.Error(w, "failed to parse request form", http.StatusBadRequest)
-			return
-		}
-
-		command := req.Form.Get("command")
-		algorithm := identifySignatureAlgorithm(req.Form)
-		testServer.mu.Lock()
-		testServer.attempts = append(testServer.attempts, signatureAttempt{
-			Command:   command,
-			Algorithm: algorithm,
-		})
-		testServer.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		if !allowedAlgorithms[algorithm] {
-			w.WriteHeader(http.StatusUnauthorized)
-			fmt.Fprint(w, `{"errorresponse":{"errorcode":401,"cserrorcode":9999,"errortext":"unable to verify request signature"}}`)
-			return
-		}
-
-		fmt.Fprint(w, successResponse(command))
-	}))
-	testServer.server = server
-	t.Cleanup(server.Close)
-	return testServer
-}
-
-func identifySignatureAlgorithm(form url.Values) string {
-	unsigned := cloneRequestParams(form)
-	signature := unsigned.Get("signature")
-	unsigned.Del("signature")
-
-	unsignedRequest := encodeRequestParams(unsigned)
-	for _, algorithm := range []string{config.SignatureAlgorithmHmacSHA512, config.SignatureAlgorithmHmacSHA1} {
-		expected, err := signRequest(unsignedRequest, testSecretKey, algorithm)
-		if err != nil {
-			return "unknown"
-		}
-		if signature == expected {
-			return algorithm
-		}
-	}
-	return "unknown"
-}
-
-func successResponse(command string) string {
-	responseKey := strings.ToLower(command) + "response"
-	if strings.EqualFold(command, "listApis") {
-		return `{"listapisresponse":{"count":0,"api":[]}}`
-	}
-	return fmt.Sprintf(`{"%s":{"success":true}}`, responseKey)
-}
-
-func newTestRequest(t *testing.T, serverURL string, signatureAlgorithm string) *Request {
+func newTestRequest(t *testing.T, serverURL, algorithm string) *Request {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
-		Dir:         dir,
-		ConfigFile:  filepath.Join(dir, "config"),
-		HistoryFile: filepath.Join(dir, "history"),
-		Core: &config.Core{
-			Prompt:       "cmk",
-			AsyncBlock:   true,
-			Timeout:      30,
-			Output:       config.JSON,
-			VerifyCert:   true,
-			ProfileName:  "localcloud",
-			AutoComplete: true,
-			PostRequest:  true,
-		},
+		Dir: dir, ConfigFile: filepath.Join(dir, "config"), HistoryFile: filepath.Join(dir, "history"),
+		Core: &config.Core{Prompt: "cmk", Timeout: 30, Output: config.JSON, VerifyCert: true, ProfileName: "europa", PostRequest: true},
 		ActiveProfile: &config.ServerProfile{
-			URL:                serverURL,
-			Domain:             "/",
-			APIKey:             testAPIKey,
-			SecretKey:          testSecretKey,
-			SignatureAlgorithm: signatureAlgorithm,
-			Client:             http.DefaultClient,
+			URL: serverURL, Domain: "/", APIKey: testAPIKey, SecretKey: testSecretKey,
+			SignatureAlgorithm: algorithm, Client: &http.Client{Timeout: 5 * time.Second},
 		},
 	}
+	t.Cleanup(func() {
+		if cfg.Cancel != nil {
+			cfg.Cancel()
+		}
+	})
 	return NewRequest(GetAPIHandler(), cfg, nil, false)
 }
 
-func (s *signatureTestServer) snapshotAttempts() []signatureAttempt {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	attempts := make([]signatureAttempt, len(s.attempts))
-	copy(attempts, s.attempts)
-	return attempts
-}
-
-func TestSignRequestHmacSHA1(t *testing.T) {
-	got, err := signRequest("apikey=abc&command=listZones&response=json", "secret", config.SignatureAlgorithmHmacSHA1)
+func TestMoldSigningVector(t *testing.T) {
+	data, err := os.ReadFile("testdata/mold-signing.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "tcMI1Kpm20pLhrrVYtCCcualuBU=" {
-		t.Fatalf("HmacSHA1 signature = %q", got)
+	var vector struct {
+		Secret, Canonical, Signature string
+		Params                       map[string]string
 	}
-}
-
-func TestSignRequestHmacSHA512(t *testing.T) {
-	got, err := signRequest("apikey=abc&command=listZones&response=json", "secret", config.SignatureAlgorithmHmacSHA512)
+	if err := json.Unmarshal(data, &vector); err != nil {
+		t.Fatal(err)
+	}
+	params := make(url.Values)
+	for key, value := range vector.Params {
+		params.Set(key, value)
+	}
+	canonical := strings.ToLower(encodeRequestParams(params))
+	if canonical != vector.Canonical {
+		t.Fatalf("canonical request = %q, want %q", canonical, vector.Canonical)
+	}
+	signature, err := signRequest(canonical, vector.Secret, config.SignatureAlgorithmHmacSHA256)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "/JUUf9SPvNd0sjdbfIxsCxYItNUlGauI+T71cOhHd5fYffHuVAXIba9RzFBK+empezGCzlhw4+R9LFri3CG+oQ==" {
-		t.Fatalf("HmacSHA512 signature = %q", got)
+	if signature != vector.Signature {
+		t.Fatalf("signature = %q, want %q", signature, vector.Signature)
 	}
 }
 
-func TestExplicitHmacSHA512DoesNotTryHmacSHA1(t *testing.T) {
-	server := newSignatureTestServer(t, map[string]bool{
-		config.SignatureAlgorithmHmacSHA1: true,
-	})
-	request := newTestRequest(t, server.server.URL, config.SignatureAlgorithmHmacSHA512)
-
-	if _, err := NewAPIRequest(request, "listZones", nil, false); err == nil {
-		t.Fatal("expected explicit HmacSHA512 request to fail")
-	}
-
-	attempts := server.snapshotAttempts()
-	if len(attempts) != 1 {
-		t.Fatalf("attempt count = %d, want 1", len(attempts))
-	}
-	if attempts[0].Algorithm != config.SignatureAlgorithmHmacSHA512 {
-		t.Fatalf("attempted algorithm = %q, want %q", attempts[0].Algorithm, config.SignatureAlgorithmHmacSHA512)
-	}
-}
-
-func TestAutoPersistsHmacSHA512WhenProbeSucceeds(t *testing.T) {
-	server := newSignatureTestServer(t, map[string]bool{
-		config.SignatureAlgorithmHmacSHA512: true,
-	})
-	request := newTestRequest(t, server.server.URL, config.SignatureAlgorithmAuto)
-
-	if _, err := NewAPIRequest(request, "listZones", nil, false); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := request.Config.ActiveProfile.SignatureAlgorithm; got != config.SignatureAlgorithmHmacSHA512 {
-		t.Fatalf("persisted signature algorithm = %q, want %q", got, config.SignatureAlgorithmHmacSHA512)
-	}
-	attempts := server.snapshotAttempts()
-	if len(attempts) != 2 {
-		t.Fatalf("attempt count = %d, want 2", len(attempts))
-	}
-	if attempts[0] != (signatureAttempt{Command: "listApis", Algorithm: config.SignatureAlgorithmHmacSHA512}) {
-		t.Fatalf("first attempt = %+v, want listApis with HmacSHA512", attempts[0])
-	}
-	if attempts[1] != (signatureAttempt{Command: "listZones", Algorithm: config.SignatureAlgorithmHmacSHA512}) {
-		t.Fatalf("second attempt = %+v, want listZones with HmacSHA512", attempts[1])
-	}
-}
-
-func TestAutoFallsBackAndPersistsHmacSHA1(t *testing.T) {
-	server := newSignatureTestServer(t, map[string]bool{
-		config.SignatureAlgorithmHmacSHA1: true,
-	})
-	request := newTestRequest(t, server.server.URL, config.SignatureAlgorithmAuto)
-
-	if _, err := NewAPIRequest(request, "listZones", nil, false); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := request.Config.ActiveProfile.SignatureAlgorithm; got != config.SignatureAlgorithmHmacSHA1 {
-		t.Fatalf("persisted signature algorithm = %q, want %q", got, config.SignatureAlgorithmHmacSHA1)
-	}
-	attempts := server.snapshotAttempts()
-	if len(attempts) != 3 {
-		t.Fatalf("attempt count = %d, want 3", len(attempts))
-	}
-	if attempts[0] != (signatureAttempt{Command: "listApis", Algorithm: config.SignatureAlgorithmHmacSHA512}) {
-		t.Fatalf("first attempt = %+v, want listApis with HmacSHA512", attempts[0])
-	}
-	if attempts[1] != (signatureAttempt{Command: "listApis", Algorithm: config.SignatureAlgorithmHmacSHA1}) {
-		t.Fatalf("second attempt = %+v, want listApis with HmacSHA1", attempts[1])
-	}
-	if attempts[2] != (signatureAttempt{Command: "listZones", Algorithm: config.SignatureAlgorithmHmacSHA1}) {
-		t.Fatalf("third attempt = %+v, want listZones with HmacSHA1", attempts[2])
-	}
-}
-
-func TestAutoDoesNotRetryUserCommandDirectly(t *testing.T) {
-	server := newSignatureTestServer(t, map[string]bool{
-		config.SignatureAlgorithmHmacSHA1: true,
-	})
-	request := newTestRequest(t, server.server.URL, config.SignatureAlgorithmAuto)
-
-	if _, err := NewAPIRequest(request, "deployVirtualMachine", []string{"serviceofferingid=1"}, false); err != nil {
-		t.Fatal(err)
-	}
-
-	userCommandAttempts := 0
-	for _, attempt := range server.snapshotAttempts() {
-		if attempt.Command == "deployVirtualMachine" {
-			userCommandAttempts++
+// Independently model the server's Java URLEncoder contract, without the client encoder.
+func moldSignature(params url.Values) string {
+	keys := make([]string, 0, len(params))
+	for key := range params {
+		if key != "signature" {
+			keys = append(keys, key)
 		}
 	}
-	if userCommandAttempts != 1 {
-		t.Fatalf("deployVirtualMachine attempt count = %d, want 1", userCommandAttempts)
+	sort.Strings(keys)
+	var pairs []string
+	for _, key := range keys {
+		var encoded strings.Builder
+		for _, b := range []byte(params.Get(key)) {
+			switch {
+			case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', strings.ContainsRune("-_.*", rune(b)):
+				encoded.WriteByte(b)
+			default:
+				fmt.Fprintf(&encoded, "%%%02X", b)
+			}
+		}
+		pairs = append(pairs, key+"="+encoded.String())
+	}
+	mac := hmac.New(sha256.New, []byte(testSecretKey))
+	mac.Write([]byte(strings.ToLower(strings.Join(pairs, "&"))))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestMoldKeyAuthentication(t *testing.T) {
+	for _, post := range []bool{false, true} {
+		for _, algorithm := range []string{"", "auto", config.SignatureAlgorithmHmacSHA256} {
+			t.Run(fmt.Sprintf("post=%t/algorithm=%s", post, algorithm), func(t *testing.T) {
+				var calls int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					atomic.AddInt32(&calls, 1)
+					if err := req.ParseForm(); err != nil {
+						t.Error(err)
+						w.WriteHeader(400)
+						return
+					}
+					method := http.MethodGet
+					if post {
+						method = http.MethodPost
+					}
+					if req.Method != method {
+						t.Errorf("HTTP method = %s, want %s", req.Method, method)
+					}
+					p := req.Form
+					if p.Get("command") != "listZones" || p.Get("apiKey") != testAPIKey || p.Get("name") != "a b+c%*~한글" || p.Get("signatureversion") != "3" || p.Get("response") != "json" {
+						t.Error("request parameters did not survive transport")
+					}
+					if p.Has("username") || p.Has("password") || p.Has("secretkey") || p.Has("sessionkey") {
+						t.Error("key authentication sent session credentials")
+					}
+					expires, err := time.Parse(time.RFC3339, p.Get("expires"))
+					if err != nil || !expires.After(time.Now()) || expires.After(time.Now().Add(16*time.Minute)) {
+						t.Error("invalid signed expiration")
+					}
+					if p.Get("signature") != moldSignature(p) {
+						t.Error("Mold rejected HMAC-SHA256 signature")
+						w.WriteHeader(401)
+						return
+					}
+					fmt.Fprint(w, `{"listzonesresponse":{"count":0,"zone":[]}}`)
+				}))
+				defer server.Close()
+				request := newTestRequest(t, server.URL, algorithm)
+				request.Config.Core.PostRequest = post
+				request.Config.ActiveProfile.Username = "admin"
+				request.Config.ActiveProfile.Password = "unused-password"
+				if _, err := NewAPIRequest(request, "listZones", []string{"name=a b+c%*~한글"}, false); err != nil {
+					t.Fatal(err)
+				}
+				if got := atomic.LoadInt32(&calls); got != 1 {
+					t.Fatalf("request count = %d, want one command with no algorithm probe", got)
+				}
+			})
+		}
+	}
+}
+
+func TestKeyAuthenticationDoesNotRetryOrFallBackToLogin(t *testing.T) {
+	for _, status := range []int{401, 403, 500} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var calls int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				req.ParseForm()
+				if req.Form.Get("command") != "deployVirtualMachine" || req.Form.Get("signature") != moldSignature(req.Form) {
+					t.Error("expected the original command signed with SHA256")
+				}
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"errorresponse":{"errorcode":%d,"errortext":"request rejected"}}`, status)
+			}))
+			defer server.Close()
+			request := newTestRequest(t, server.URL, "auto")
+			request.Config.ActiveProfile.Username, request.Config.ActiveProfile.Password = "admin", "unused-password"
+			if _, err := NewAPIRequest(request, "deployVirtualMachine", nil, false); err == nil {
+				t.Fatal("expected API error")
+			}
+			if got := atomic.LoadInt32(&calls); got != 1 {
+				t.Fatalf("request count = %d, want 1 without fallback or replay", got)
+			}
+		})
+	}
+}
+
+func TestPasswordAuthenticationStillUsesSession(t *testing.T) {
+	for _, post := range []bool{false, true} {
+		t.Run(fmt.Sprintf("post=%t", post), func(t *testing.T) {
+			var calls int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				req.ParseForm()
+				if req.Form.Get("command") == "login" {
+					if req.Method != http.MethodPost || req.Form.Get("username") != "admin" || req.Form.Get("password") != "test-password" {
+						t.Error("login credentials or method changed")
+					}
+					http.SetCookie(w, &http.Cookie{Name: "sessionkey", Value: "test-session", Path: "/"})
+					fmt.Fprint(w, `{"loginresponse":{"sessionkey":"test-session"}}`)
+					return
+				}
+				if req.Form.Get("command") != "listZones" || req.Form.Get("sessionkey") != "test-session" || req.Form.Has("signature") || req.Form.Has("apiKey") {
+					t.Error("expected unsigned session authentication")
+				}
+				fmt.Fprint(w, `{"listzonesresponse":{"count":0,"zone":[]}}`)
+			}))
+			defer server.Close()
+			request := newTestRequest(t, server.URL, config.SignatureAlgorithmHmacSHA256)
+			request.Config.Core.PostRequest = post
+			profile := request.Config.ActiveProfile
+			profile.APIKey, profile.SecretKey = "", ""
+			profile.Username, profile.Password = "admin", "test-password"
+			profile.Client.Jar, _ = cookiejar.New(nil)
+			if _, err := NewAPIRequest(request, "listZones", nil, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := atomic.LoadInt32(&calls); got != 2 {
+				t.Fatalf("request count = %d, want login and listZones", got)
+			}
+		})
 	}
 }
