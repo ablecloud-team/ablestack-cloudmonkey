@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: Apache-2.0
+name: ABLESTACK Release Build
+
+on:
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'scripts/**', 'packaging/**', 'config/about.go', 'go.mod', 'go.sum', 'RELEASE.md']
+  push:
+    branches: [main, 'codex/**']
+    tags: ['v*', '[0-9]*']
+    paths: ['.github/workflows/release.yml', 'scripts/**', 'packaging/**', 'config/about.go', 'go.mod', 'go.sum', 'RELEASE.md']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vMAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH)
+        required: true
+        type: string
+      create_release:
+        description: Create or update a draft GitHub Release on Upstream
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_type == 'branch' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      ref: ${{ steps.meta.outputs.ref }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and select source
+        id: meta
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          REQUESTED_RELEASE: ${{ inputs.create_release }}
+        run: |
+          create_release=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=${REQUESTED_TAG:-$GITHUB_REF_NAME}
+            version=${tag#v}
+            if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Release tags must be vMAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            ref=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+            git merge-base --is-ancestor "$ref" origin/main
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]] || \
+               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED_RELEASE" == true ]]; then
+              create_release=true
+            fi
+          else
+            # Branch and PR builds verify packaging without creating a tag or release.
+            version=0.0.0
+            tag="candidate-${GITHUB_SHA:0:12}"
+            ref=$GITHUB_SHA
+          fi
+          printf 'version=%s\ntag=%s\nref=%s\ncreate_release=%s\n' \
+            "$version" "$tag" "$ref" "$create_release" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: go.sum
+      - name: Build six platform archives and source archive
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: scripts/build-release.sh "$RELEASE_VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  rpm:
+    name: Rocky 9.9 RPM (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    container:
+      image: rockylinux/rockylinux:9.9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+    steps:
+      - name: Install Rocky build tools
+        run: dnf -y install git-core golang rpm-build tar gzip libstdc++
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - name: Build RPM from committed sources
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # The checkout belongs to the host runner UID; trust only this job's checkout.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/build-rpm.sh "$RELEASE_VERSION" dist
+      - name: Verify RPM install, version, file integrity and removal
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          rpm -Uvh dist/*.rpm
+          test "$(rpm -q --qf '%{VERSION} %{ARCH}' ablestack-cloudmonkey)" = "$RELEASE_VERSION $RELEASE_ARCH"
+          cmk -v | grep -F " $RELEASE_VERSION (build: $(git rev-parse HEAD),"
+          rpm -V ablestack-cloudmonkey
+          rpm -e ablestack-cloudmonkey
+          test ! -e /usr/bin/cmk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-rpm-${{ matrix.arch }}
+          path: dist/*.rpm
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    needs: [prepare, binaries, rpm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz *.zip *.rpm > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: [prepare, assemble]
+    if: needs.prepare.outputs.create_release == 'true' && github.repository == 'ablecloud-team/ablestack-cloudmonkey'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-assets
+          path: dist
+      - name: Attach assets to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --json isDraft >/dev/null 2>&1; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --verify-tag --draft \
+              --title "ABLESTACK CloudMonkey $RELEASE_TAG" \
+              --notes 'Mold Europa HMAC-SHA256 client. Includes Linux/macOS/Windows binaries, Rocky Linux 9.9 x86_64/aarch64 RPMs, sources and SHA256SUMS.'
+          fi

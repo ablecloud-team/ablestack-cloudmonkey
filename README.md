@@ -5,6 +5,9 @@ HMAC-SHA256 exclusively; existing profiles are migrated on load. Username/passwo
 session authentication remains supported. See [Mold compatibility and testing](MOLD_COMPATIBILITY.md)
 for the signing contract, migration behavior, and validation results.
 
+Release binaries and Rocky Linux 9.9 RPMs are built by GitHub Actions.
+See [release builds](RELEASE.md) for tags, manual builds, and installation.
+
 `cloudmonkey` :cloud::monkey_face: is a command line interface (CLI) for
 [Apache CloudStack](http://cloudstack.apache.org).
 It can be used both as an interactive shell and as a command-line tool, simplifying Apache CloudStack configuration and management.

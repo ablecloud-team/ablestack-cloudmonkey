@@ -19,6 +19,9 @@ package config
 
 import "fmt"
 
+// BuildVersion can be set from a release tag using the Go linker.
+var BuildVersion = "6.6.0"
+
 // Name of the CLI
 func (c *Config) Name() string {
 	return "Apache CloudStack 🐵 CloudMonkey"
@@ -26,7 +29,7 @@ func (c *Config) Name() string {
 
 // Version CLI
 func (c *Config) Version() string {
-	return "6.6.0"
+	return BuildVersion
 }
 
 // PrintHeader prints startup message in CLI mode
