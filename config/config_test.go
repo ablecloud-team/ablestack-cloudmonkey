@@ -38,21 +38,19 @@ func testCore() *Core {
 	}
 }
 
-func TestDefaultProfileSignatureAlgorithmAuto(t *testing.T) {
+func TestDefaultProfileSignatureAlgorithmSHA256(t *testing.T) {
 	profile := defaultProfile()
-	if profile.SignatureAlgorithm != SignatureAlgorithmAuto {
-		t.Fatalf("default signature algorithm = %q, want %q", profile.SignatureAlgorithm, SignatureAlgorithmAuto)
+	if profile.SignatureAlgorithm != SignatureAlgorithmHmacSHA256 {
+		t.Fatalf("default signature algorithm = %q, want %q", profile.SignatureAlgorithm, SignatureAlgorithmHmacSHA256)
 	}
 }
 
 func TestNormalizeSignatureAlgorithmCanonicalizesInput(t *testing.T) {
 	tests := map[string]string{
-		"":            SignatureAlgorithmAuto,
-		" AUTO ":      SignatureAlgorithmAuto,
-		"hmacsha1":    SignatureAlgorithmHmacSHA1,
-		"HMACSHA512":  SignatureAlgorithmHmacSHA512,
-		"HmacSHA512":  SignatureAlgorithmHmacSHA512,
-		" HmacSHA1  ": SignatureAlgorithmHmacSHA1,
+		"":             SignatureAlgorithmHmacSHA256,
+		" AUTO ":       SignatureAlgorithmHmacSHA256,
+		"hmacsha256":   SignatureAlgorithmHmacSHA256,
+		" HMACSHA256 ": SignatureAlgorithmHmacSHA256,
 	}
 
 	for input, want := range tests {
@@ -66,51 +64,73 @@ func TestNormalizeSignatureAlgorithmCanonicalizesInput(t *testing.T) {
 	}
 }
 
-func TestSaveConfigMigratesMissingSignatureAlgorithmToAuto(t *testing.T) {
-	dir := t.TempDir()
-	configFile := filepath.Join(dir, "config")
-	conf := ini.Empty()
-	conf.Section(ini.DEFAULT_SECTION).ReflectFrom(testCore())
-	conf.Section("localcloud").ReflectFrom(&ServerProfile{
-		URL:       DefaultACSAPIEndpoint,
-		Username:  "admin",
-		Password:  "password",
-		Domain:    "/",
-		APIKey:    "api-key",
-		SecretKey: "secret-key",
-	})
-	conf.Section("localcloud").DeleteKey("signaturealgorithm")
-	if err := conf.SaveTo(configFile); err != nil {
-		t.Fatal(err)
-	}
+func TestSaveConfigMigratesSignatureAlgorithmToSHA256(t *testing.T) {
+	for _, old := range []string{"", "auto", "HmacSHA1", "HmacSHA512", "HmacSHA256"} {
+		t.Run(old, func(t *testing.T) {
+			dir := t.TempDir()
+			configFile := filepath.Join(dir, "config")
+			conf := ini.Empty()
+			conf.Section(ini.DEFAULT_SECTION).ReflectFrom(testCore())
+			conf.Section("localcloud").ReflectFrom(&ServerProfile{
+				URL:       DefaultACSAPIEndpoint,
+				Username:  "admin",
+				Password:  "password",
+				Domain:    "/",
+				APIKey:    "api-key",
+				SecretKey: "secret-key",
+			})
+			for _, name := range []string{"localcloud", "inactive"} {
+				if old == "" {
+					conf.Section(name).DeleteKey("signaturealgorithm")
+				} else {
+					conf.Section(name).Key("signaturealgorithm").SetValue(old)
+				}
+			}
+			if err := conf.SaveTo(configFile); err != nil {
+				t.Fatal(err)
+			}
 
-	cfg := &Config{
-		Dir:         dir,
-		ConfigFile:  configFile,
-		HistoryFile: filepath.Join(dir, "history"),
-		Core:        testCore(),
-	}
-	saveConfig(cfg)
+			cfg := &Config{
+				Dir:         dir,
+				ConfigFile:  configFile,
+				HistoryFile: filepath.Join(dir, "history"),
+				Core:        testCore(),
+			}
+			saveConfig(cfg)
 
-	updated := readConfig(cfg)
-	got := updated.Section("localcloud").Key("signaturealgorithm").String()
-	if got != SignatureAlgorithmAuto {
-		t.Fatalf("persisted signaturealgorithm = %q, want %q", got, SignatureAlgorithmAuto)
-	}
-	if cfg.ActiveProfile.SignatureAlgorithm != SignatureAlgorithmAuto {
-		t.Fatalf("active profile signature algorithm = %q, want %q", cfg.ActiveProfile.SignatureAlgorithm, SignatureAlgorithmAuto)
+			updated := readConfig(cfg)
+			for _, name := range []string{"localcloud", "inactive"} {
+				if got := updated.Section(name).Key("signaturealgorithm").String(); got != SignatureAlgorithmHmacSHA256 {
+					t.Fatalf("%s persisted signaturealgorithm = %q, want %q", name, got, SignatureAlgorithmHmacSHA256)
+				}
+			}
+			if cfg.ActiveProfile.SignatureAlgorithm != SignatureAlgorithmHmacSHA256 {
+				t.Fatalf("active profile signature algorithm = %q, want %q", cfg.ActiveProfile.SignatureAlgorithm, SignatureAlgorithmHmacSHA256)
+			}
+			if cfg.ActiveProfile.APIKey != "api-key" || cfg.ActiveProfile.SecretKey != "secret-key" {
+				t.Fatal("migration changed credentials")
+			}
+		})
 	}
 }
 
-func TestPromptAddsFIPSIndicatorForHmacSHA512(t *testing.T) {
+func TestLegacySignatureAlgorithmsCannotBeSelected(t *testing.T) {
+	for _, algorithm := range []string{"HmacSHA1", "HmacSHA512", "invalid"} {
+		if _, err := NormalizeSignatureAlgorithm(algorithm); err == nil {
+			t.Errorf("expected %s to be rejected", algorithm)
+		}
+	}
+}
+
+func TestPromptDoesNotClaimFIPSCompliance(t *testing.T) {
 	cfg := &Config{
 		Core: testCore(),
 		ActiveProfile: &ServerProfile{
-			SignatureAlgorithm: SignatureAlgorithmHmacSHA512,
+			SignatureAlgorithm: SignatureAlgorithmHmacSHA256,
 		},
 	}
 
-	if got := cfg.GetPrompt(); !strings.Contains(got, "(localcloud-fips)") {
-		t.Fatalf("prompt = %q, want FIPS profile indicator", got)
+	if got := cfg.GetPrompt(); strings.Contains(got, "fips") || !strings.Contains(got, "(localcloud)") {
+		t.Fatalf("unexpected profile prompt = %q", got)
 	}
 }

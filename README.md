@@ -1,18 +1,23 @@
-## CloudMonkey [![Build Status](https://github.com/apache/cloudstack/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/apache/cloudstack/actions/workflows/build.yml) [![RAT Check](https://github.com/apache/cloudstack-cloudmonkey/actions/workflows/rat.yaml/badge.svg?branch=main)](https://github.com/apache/cloudstack-cloudmonkey/actions/workflows/rat.yamll) [![Lint Check](https://github.com/apache/cloudstack-cloudmonkey/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/apache/cloudstack-cloudmonkey/actions/workflows/lint.yml) [![](https://images.microbadger.com/badges/version/apache/cloudstack-cloudmonkey.svg)](https://hub.docker.com/r/apache/cloudstack-cloudmonkey) [![cloudmonkey](https://snapcraft.io/cloudmonkey/badge.svg)](https://snapcraft.io/cloudmonkey)
+## ABLESTACK CloudMonkey [![CI](https://github.com/ablecloud-team/ablestack-cloudmonkey/actions/workflows/ablestack-cloudmonkey.yml/badge.svg?branch=main)](https://github.com/ablecloud-team/ablestack-cloudmonkey/actions/workflows/ablestack-cloudmonkey.yml)
+
+This fork targets ABLESTACK Mold Europa. API key authentication uses
+HMAC-SHA256 exclusively; existing profiles are migrated on load. Username/password
+session authentication remains supported. See [Mold compatibility and testing](MOLD_COMPATIBILITY.md)
+for the signing contract, migration behavior, and validation results.
 
 `cloudmonkey` :cloud::monkey_face: is a command line interface (CLI) for
 [Apache CloudStack](http://cloudstack.apache.org).
 It can be used both as an interactive shell and as a command-line tool, simplifying Apache CloudStack configuration and management.
 
-The modern CloudMonkey is a rewritten and simplified port in Go, compatible
-with Apache CloudStack 4.9 and above. The legacy cloudmonkey written in Python
-can be used with Apache CloudStack 4.0-incubating and above.
+The modern CloudMonkey is a rewritten and simplified port in Go. The original
+Apache implementation supports CloudStack; this fork uses Mold's API key signing
+contract and does not provide SHA1/SHA512 compatibility.
 
 For documentation, kindly see the [wiki](https://github.com/apache/cloudstack-cloudmonkey/wiki).
 
 ### Development
 
-To develop CloudMonkey, you need Go 1.11 or later and a unix-like
+To develop CloudMonkey, you need Go 1.20 or later and a unix-like
 environment. You can use the following targets for building:
 
     $ make help
@@ -60,7 +65,7 @@ Report issue(s) on the `user` mailing list and/or open a Github [issue](https://
 3. Commit your change
 4. Write tests for your change if applicable
 5. Run the tests, ensuring they all pass
-6. Submit a [Pull Request](https://github.com/apache/cloudstack-cloudmonkey/pull/new/main) using Github
+6. Submit a [Pull Request](https://github.com/ablecloud-team/ablestack-cloudmonkey/pull/new/main) using Github
 
 ### History
 
